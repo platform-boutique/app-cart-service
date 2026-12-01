@@ -1,5 +1,5 @@
 # --- Stage 1: Build ---
-FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:bef136a371963aaa46ec97882845ef6f54dec15728bb4b128b1c2a400ffbc9b4 AS builder
+FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d AS builder
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ RUN dotnet publish src/cartservice.csproj \
 # --- Stage 2: Grafana Pyroscope .NET profiler (OBS-40, ADR 2) ---
 # Release pyroscope-1.6.1 (2026-11-09), glibc x86_64 (amd64 only, IMG-04). ADD --checksum makes the build fail when the
 # download differs from this SHA-256 (the digest GitHub shows for the release asset). Newer release: change both ARGs.
-FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:bef136a371963aaa46ec97882845ef6f54dec15728bb4b128b1c2a400ffbc9b4 AS profiler
+FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d AS profiler
 ARG TARGETARCH
 ARG PYROSCOPE_DOTNET_VERSION=1.6.1
 ARG PYROSCOPE_DOTNET_SHA256=9efda5cf621511ff937a0f765fe8af0ea59ab8c47a227c8afcf25637779dd36f
@@ -34,7 +34,7 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" \
     && chmod 0644 /out/*.so
 
 # --- Stage 3: Run ---
-FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:12b1135f5f8b3c0a214f2a680ff2033dff4f684f445d6c697d9524ceeb303586
+FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:aac50ceef10391e78a899e3d2ccd00bbafa2dcb56ccf4586cbccf00edb84fc21
 
 ARG SERVICE_VERSION=dev
 ARG SERVICE_COMMIT=unknown
