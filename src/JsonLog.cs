@@ -9,7 +9,7 @@ namespace cartservice
     /// <summary>
     /// The one log line shape (OBS-30, same as the Go services): a single JSON object per line with
     /// timestamp (RFC3339 UTC), severity (debug|info|warning|error), message, service, version and, only when present,
-    /// trace_id/span_id, request_id, error and the allow-listed extra fields.
+    /// trace_id/span_id, request_id, error, stack and the allow-listed extra fields.
     /// </summary>
     public static class JsonLog
     {
@@ -40,11 +40,34 @@ namespace cartservice
         public static string Timestamp(DateTimeOffset now) =>
             now.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", CultureInfo.InvariantCulture);
 
-        /// <summary>The error string for an exception: type and message, never the stack trace.</summary>
+        /// <summary>The <c>error</c> field of an exception: type and message (the stack trace goes into <c>stack</c>).</summary>
         public static string ErrorString(Exception exception)
         {
             ArgumentNullException.ThrowIfNull(exception);
             return $"{exception.GetType().Name}: {exception.Message}";
+        }
+
+        /// <summary>
+        /// The <c>stack</c> field: the whole exception text (stack frames and inner exceptions, newlines escaped inside the JSON
+        /// string), or null when neither the exception nor an inner one was ever thrown and so has no frames.
+        /// </summary>
+        public static string? StackString(Exception exception)
+        {
+            ArgumentNullException.ThrowIfNull(exception);
+            return HasStack(exception) ? exception.ToString() : null;
+        }
+
+        private static bool HasStack(Exception exception)
+        {
+            for (Exception? e = exception; e is not null; e = e.InnerException)
+            {
+                if (!string.IsNullOrEmpty(e.StackTrace))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>Hex ids of the current activity, or null outside a span (never empty or all zeros).</summary>
@@ -67,7 +90,8 @@ namespace cartservice
             (string TraceId, string SpanId)? ids,
             string? requestId,
             string? error,
-            IEnumerable<KeyValuePair<string, string>>? extra = null)
+            IEnumerable<KeyValuePair<string, string>>? extra = null,
+            string? stack = null)
         {
             ArgumentNullException.ThrowIfNull(identity);
 
@@ -97,6 +121,11 @@ namespace cartservice
                     writer.WriteString("error", error);
                 }
 
+                if (!string.IsNullOrEmpty(stack))
+                {
+                    writer.WriteString("stack", stack);
+                }
+
                 if (extra is not null)
                 {
                     foreach (KeyValuePair<string, string> kv in extra)
@@ -112,12 +141,31 @@ namespace cartservice
         }
 
         /// <summary>An uncaught startup error as a JSON line on stdout (the process logger may not exist yet).</summary>
-        public static void WriteStartupError(Exception exception, ServiceIdentity identity, TextWriter output)
+        public static void WriteStartupError(Exception exception, ServiceIdentity identity, TextWriter output) =>
+            WriteError("startup failed", exception, identity, output);
+
+        /// <summary>An error line written directly to <paramref name="output"/>, past the logger: startup failures and crashes.</summary>
+        public static void WriteError(string message, Exception exception, ServiceIdentity identity, TextWriter output)
         {
             ArgumentNullException.ThrowIfNull(exception);
             ArgumentNullException.ThrowIfNull(output);
-            output.WriteLine(Build(DateTimeOffset.UtcNow, LogLevel.Error, "startup failed", identity, null, null, ErrorString(exception)));
+            output.WriteLine(Build(DateTimeOffset.UtcNow, LogLevel.Error, message, identity, null, null, ErrorString(exception), stack: StackString(exception)));
             output.Flush();
         }
+
+        /// <summary>
+        /// An exception nobody caught on any thread would be printed by the runtime as several lines of text on stderr:
+        /// write it as one JSON line instead and exit with code 1 (the exit stops the runtime before it prints its dump).
+        /// A runtime crash (out of memory, native fault) cannot be caught here.
+        /// </summary>
+        public static void ReportUnhandledExceptions(ServiceIdentity identity) =>
+            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            {
+                if (args.ExceptionObject is Exception exception)
+                {
+                    WriteError("uncaught exception", exception, identity, Console.Out);
+                    Environment.Exit(1);
+                }
+            };
     }
 }

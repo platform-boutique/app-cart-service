@@ -59,7 +59,8 @@ namespace cartservice
                 JsonLog.CurrentIds(),
                 requestId,
                 logEntry.Exception is null ? null : JsonLog.ErrorString(logEntry.Exception),
-                extra);
+                extra,
+                logEntry.Exception is null ? null : JsonLog.StackString(logEntry.Exception));
             textWriter.WriteLine(line);
         }
 

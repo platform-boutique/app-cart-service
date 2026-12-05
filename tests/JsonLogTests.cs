@@ -133,7 +133,7 @@ namespace cartservice.tests
         public void SeverityNames(LogLevel level, string expected) => Assert.Equal(expected, JsonLog.Severity(level));
 
         [Fact]
-        public void Exception_BecomesErrorString_WithoutStackTrace()
+        public void Exception_NeverThrown_BecomesErrorString_WithoutStack()
         {
             (ILogger logger, StringWriter output, ILoggerFactory factory) = NewLogger();
             using (factory)
@@ -147,7 +147,39 @@ namespace cartservice.tests
             JsonElement line = Lines(output).Single();
             Assert.Equal("error", line.GetProperty("severity").GetString());
             Assert.Equal("InvalidOperationException: redis down", line.GetProperty("error").GetString());
-            Assert.DoesNotContain("   at ", output.ToString(), StringComparison.Ordinal);
+            Assert.False(line.TryGetProperty("stack", out _));
+        }
+
+        [Fact]
+        public void ThrownException_HasTheStackInsideTheSameLine()
+        {
+            (ILogger logger, StringWriter output, ILoggerFactory factory) = NewLogger();
+            using (factory)
+            {
+#pragma warning disable CA1848
+                logger.LogError(Thrown(), "Failed to get cart");
+#pragma warning restore CA1848
+            }
+
+            Assert.Single(output.ToString().TrimEnd().Split('\n'));
+            JsonElement line = Lines(output).Single();
+            Assert.Equal("InvalidOperationException: redis down", line.GetProperty("error").GetString());
+            string stack = line.GetProperty("stack").GetString()!;
+            Assert.Contains("   at ", stack, StringComparison.Ordinal);
+            Assert.Contains(nameof(Thrown), stack, StringComparison.Ordinal);
+            Assert.Contains("TimeoutException: inner cause", stack, StringComparison.Ordinal);
+        }
+
+        private static InvalidOperationException Thrown()
+        {
+            try
+            {
+                throw new InvalidOperationException("redis down", new TimeoutException("inner cause"));
+            }
+            catch (InvalidOperationException ex)
+            {
+                return ex;
+            }
         }
 
         [Fact]
@@ -229,6 +261,20 @@ namespace cartservice.tests
             Assert.Equal("startup failed", line.GetProperty("message").GetString());
             Assert.Equal("cart-service", line.GetProperty("service").GetString());
             Assert.Equal("InvalidOperationException: REDIS_ADDR environment variable is not set.", line.GetProperty("error").GetString());
+        }
+
+        [Fact]
+        public void CrashLine_IsOneJsonLineWithTheStack()
+        {
+            using StringWriter output = new();
+            JsonLog.WriteError("uncaught exception", Thrown(), Id, output);
+
+            string text = output.ToString();
+            Assert.Single(text.TrimEnd().Split('\n'));
+            JsonElement line = JsonDocument.Parse(text).RootElement;
+            Assert.Equal("error", line.GetProperty("severity").GetString());
+            Assert.Equal("uncaught exception", line.GetProperty("message").GetString());
+            Assert.Contains("   at ", line.GetProperty("stack").GetString(), StringComparison.Ordinal);
         }
 
         [Fact]

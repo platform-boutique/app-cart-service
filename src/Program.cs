@@ -9,7 +9,9 @@ if (args is [HealthProbe.Command])
 }
 
 // Uncaught startup errors (missing REDIS_ADDR, port in use, ...) are one JSON line on stdout, exit code 1.
+// So is an exception nobody catches later, on any thread.
 ServiceIdentity identity = ServiceIdentity.FromProcess();
+JsonLog.ReportUnhandledExceptions(identity);
 try
 {
     return Run(args, identity);
