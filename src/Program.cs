@@ -1,6 +1,7 @@
 using cartservice;
 using cartservice.services;
 using cartservice.store;
+using Microsoft.Extensions.Caching.StackExchangeRedis;
 using StackExchange.Redis;
 
 // `cartservice healthcheck` is the container HEALTHCHECK: a TCP connect to the gRPC port, no host, no telemetry.
@@ -48,9 +49,12 @@ static int Run(string[] args, ServiceIdentity identity)
     // Parsed here, so a bad string stops the start (without echoing it) and exception texts carry no keys (RedisSettings).
     ConfigurationOptions redisOptions = RedisSettings.Parse(redisAddr);
 
-    builder.Services.AddStackExchangeRedisCache(options =>
+    builder.Services.AddStackExchangeRedisCache(_ => { });
+    // The connection is still opened on first use; opening it ourselves is what lets RedisConnection log why it fails.
+    _ = builder.Services.AddOptions<RedisCacheOptions>().Configure<ILoggerFactory>((options, loggers) =>
     {
-        options.ConfigurationOptions = redisOptions;
+        ILogger logger = loggers.CreateLogger(typeof(RedisConnection).FullName!);
+        options.ConnectionMultiplexerFactory = () => RedisConnection.ConnectAsync(redisOptions, logger);
     });
 
     // Register both the concrete type (for Redis health-check) and the abstraction (for CartService).

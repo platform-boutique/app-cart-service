@@ -283,7 +283,10 @@ namespace cartservice.tests
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
             {
                 string values = state is IEnumerable<KeyValuePair<string, object?>> pairs ? string.Join(' ', pairs.Select(p => p.Value)) : string.Empty;
-                Entries.Add(($"{formatter(state, exception)} {values} {exception}", exception));
+                lock (Entries) // the client's connection events log from other threads
+                {
+                    Entries.Add(($"{formatter(state, exception)} {values} {exception}", exception));
+                }
             }
         }
 
@@ -310,6 +313,38 @@ namespace cartservice.tests
             Assert.Contains("REDIS_ADDR", ex.Message, StringComparison.Ordinal);
             Assert.DoesNotContain("SECRETPART", ex.ToString(), StringComparison.Ordinal);
             Assert.Null(ex.InnerException);
+        }
+
+        // ── Connection ────────────────────────────────────────────────────────────
+
+        /// <summary>Port 1 of the loopback interface: nothing listens there.</summary>
+        private const string Unreachable = "127.0.0.1:1,password=s3cretValue,connectTimeout=200,connectRetry=1";
+
+        [Fact]
+        public async Task ConnectionAttemptThatFails_IsLoggedWithoutThePassword()
+        {
+            CapturingLogger logger = new();
+
+            _ = await Assert.ThrowsAsync<RedisConnectionException>(() => RedisConnection.ConnectAsync(RedisSettings.Parse(Unreachable), logger).WaitAsync(Guard));
+
+            (string text, Exception? exception) = Assert.Single(logger.Entries);
+            Assert.StartsWith("Redis connection attempt failed", text, StringComparison.Ordinal);
+            Assert.IsType<RedisConnectionException>(exception);
+            Assert.DoesNotContain("s3cretValue", text, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task CommandFailure_OfTheRealClient_NamesNeitherTheKeyNorThePassword()
+        {
+            // abortConnect=false: the client exists without a server, so a command fails with the client's own exception text
+            ConfigurationOptions options = RedisSettings.Parse($"{Unreachable},abortConnect=false,asyncTimeout=200");
+            using IConnectionMultiplexer redis = await RedisConnection.ConnectAsync(options, new CapturingLogger()).WaitAsync(Guard);
+
+            Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => redis.GetDatabase().HashGetAsync(UserId, "data").WaitAsync(Guard));
+
+            Assert.Matches("HM?GET", ex.ToString()); // the command is named ...
+            Assert.DoesNotContain(UserId, ex.ToString(), StringComparison.Ordinal); // ... its key is not
+            Assert.DoesNotContain("s3cretValue", ex.ToString(), StringComparison.Ordinal);
         }
 
         // ── Client span ───────────────────────────────────────────────────────────
