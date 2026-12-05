@@ -27,6 +27,7 @@ namespace cartservice
                 ["Telemetry"] = "telemetry",
                 ["profiling"] = "profiling",
                 ["Profiling"] = "profiling",
+                ["session"] = "session", // SessionFingerprint.Of(user_id), never the id
             };
 
         public static string Severity(LogLevel level) => level switch
@@ -44,7 +45,8 @@ namespace cartservice
         public static string ErrorString(Exception exception)
         {
             ArgumentNullException.ThrowIfNull(exception);
-            return $"{exception.GetType().Name}: {exception.Message}";
+            Type type = exception is RedactedException redacted ? redacted.OriginalType : exception.GetType();
+            return $"{type.Name}: {exception.Message}";
         }
 
         /// <summary>
@@ -57,8 +59,13 @@ namespace cartservice
             return HasStack(exception) ? exception.ToString() : null;
         }
 
-        private static bool HasStack(Exception exception)
+        internal static bool HasStack(Exception exception)
         {
+            if (exception is RedactedException redacted)
+            {
+                return redacted.HasStack;
+            }
+
             for (Exception? e = exception; e is not null; e = e.InnerException)
             {
                 if (!string.IsNullOrEmpty(e.StackTrace))

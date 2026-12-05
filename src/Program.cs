@@ -1,6 +1,7 @@
 using cartservice;
 using cartservice.services;
 using cartservice.store;
+using StackExchange.Redis;
 
 // `cartservice healthcheck` is the container HEALTHCHECK: a TCP connect to the gRPC port, no host, no telemetry.
 if (args is [HealthProbe.Command])
@@ -44,9 +45,12 @@ static int Run(string[] args, ServiceIdentity identity)
     string redisAddr = Environment.GetEnvironmentVariable("REDIS_ADDR")
         ?? throw new InvalidOperationException("REDIS_ADDR environment variable is not set.");
 
+    // Parsed here, so a bad string stops the start (without echoing it) and exception texts carry no keys (RedisSettings).
+    ConfigurationOptions redisOptions = RedisSettings.Parse(redisAddr);
+
     builder.Services.AddStackExchangeRedisCache(options =>
     {
-        options.Configuration = redisAddr;
+        options.ConfigurationOptions = redisOptions;
     });
 
     // Register both the concrete type (for Redis health-check) and the abstraction (for CartService).
