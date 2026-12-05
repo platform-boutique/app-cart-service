@@ -69,5 +69,34 @@ namespace cartservice.tests
         [Fact]
         public void LegacyEnableTracing0_IsIgnored() =>
             Assert.NotNull(TelemetryConfig.OtlpEndpoint(Env(("OTEL_EXPORTER_OTLP_ENDPOINT", "http://alloy:4317"), ("ENABLE_TRACING", "0"))));
+
+        [Theory]
+        [InlineData(null, true)]
+        [InlineData("", true)]
+        [InlineData("otlp", true)]
+        [InlineData("console", true)]
+        [InlineData("none", false)]
+        [InlineData(" None ", false)]
+        public void LogsExporterNone_StopsTheLogPushOnly(string? value, bool pushed)
+        {
+            string? Env(string name) => name switch
+            {
+                "OTEL_LOGS_EXPORTER" => value,
+                "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://alloy:4317",
+                _ => null,
+            };
+
+            Assert.Equal(pushed, TelemetryConfig.PushLogs(Env));
+            Assert.NotNull(TelemetryConfig.OtlpEndpoint(Env));
+        }
+
+        [Fact]
+        public void StartingLine_SaysWhenLogsAreNotPushed()
+        {
+            Uri endpoint = new("http://alloy:4317");
+            Assert.Equal("off", TelemetryConfig.Describe(null, false));
+            Assert.Equal("on (OTLP http://alloy:4317/)", TelemetryConfig.Describe(endpoint, true));
+            Assert.Equal("on (OTLP http://alloy:4317/, logs not pushed: OTEL_LOGS_EXPORTER=none)", TelemetryConfig.Describe(endpoint, false));
+        }
     }
 }

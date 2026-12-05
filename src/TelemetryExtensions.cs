@@ -29,11 +29,11 @@ namespace cartservice
         }
 
         /// <summary>
-        /// Traces, metrics and logs over OTLP/gRPC to <paramref name="endpoint"/>. Everything is asynchronous (batch processors with
+        /// Traces, metrics and (with <paramref name="pushLogs"/>) logs over OTLP/gRPC to <paramref name="endpoint"/>. Everything is asynchronous (batch processors with
         /// bounded queues, periodic metric reader) and every export has a <see cref="ExportTimeoutMs"/> deadline.
         /// Also registers the <c>build_info{service,version,commit}</c> gauge.
         /// </summary>
-        public static IServiceCollection AddEverlyTelemetry(this IServiceCollection services, ServiceIdentity id, Uri endpoint, int metricIntervalMs)
+        public static IServiceCollection AddEverlyTelemetry(this IServiceCollection services, ServiceIdentity id, Uri endpoint, int metricIntervalMs, bool pushLogs = true)
         {
             ArgumentNullException.ThrowIfNull(services);
             ArgumentNullException.ThrowIfNull(id);
@@ -55,7 +55,7 @@ namespace cartservice
             Meter buildInfo = new(BuildInfoMeter);
             _ = buildInfo.CreateObservableGauge("build_info", () => new Measurement<int>(1, buildTags), description: "Build information of the running service (value is always 1)");
 
-            _ = services.AddOpenTelemetry()
+            OpenTelemetryBuilder telemetry = services.AddOpenTelemetry()
                 .ConfigureResource(r => r.AddIdentity(id))
                 .WithTracing(tracing =>
                 {
@@ -77,11 +77,12 @@ namespace cartservice
                             ConfigureOtlp(o);
                             reader.PeriodicExportingMetricReaderOptions.ExportIntervalMilliseconds = metricIntervalMs;
                         });
-                })
-                .WithLogging(logging =>
-                {
-                    _ = logging.AddOtlpExporter(ConfigureOtlp);
                 });
+
+            if (pushLogs)
+            {
+                _ = telemetry.WithLogging(logging => logging.AddOtlpExporter(ConfigureOtlp));
+            }
 
             return services;
         }

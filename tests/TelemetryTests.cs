@@ -1,10 +1,15 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Sockets;
 using cartservice;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Hosting;
 using OpenTelemetry;
 using OpenTelemetry.Resources;
@@ -53,6 +58,53 @@ namespace cartservice.tests
             (double value, Dictionary<string, string?> tagMap) = Assert.Single(seen);
             Assert.Equal(1, value);
             Assert.Equal(new Dictionary<string, string?> { ["service"] = "cart-service", ["version"] = "1.2.3", ["commit"] = "abc1234" }, tagMap);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task LogPush_CanBeSwitchedOff_TracesAndMetricsStay(bool pushLogs)
+        {
+            // A stand-in collector: HTTP/2 cleartext, answers every OTLP/gRPC call with OK and remembers which service was called.
+            ConcurrentBag<string> called = [];
+            WebApplicationBuilder collectorBuilder = WebApplication.CreateSlimBuilder();
+            collectorBuilder.Logging.ClearProviders();
+            collectorBuilder.Configuration.Sources.Clear(); // not the service's appsettings.json (it would open port 7070 too)
+            _ = collectorBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0, l => l.Protocols = HttpProtocols.Http2));
+            await using WebApplication collector = collectorBuilder.Build();
+            collector.Run(async context =>
+            {
+                called.Add(context.Request.Path.Value!);
+                await context.Request.Body.CopyToAsync(Stream.Null);
+                context.Response.ContentType = "application/grpc";
+                await context.Response.Body.WriteAsync(new byte[5]); // an empty response message
+                context.Response.AppendTrailer("grpc-status", "0");
+            });
+            await collector.StartAsync();
+
+            HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+            builder.Logging.ClearProviders();
+            _ = builder.Services.AddEverlyTelemetry(Id, new Uri(collector.Urls.Single()), 60000, pushLogs);
+            _ = builder.Services.AddOpenTelemetry().WithTracing(t => t.AddSource("logpush.test"));
+            using (IHost host = builder.Build())
+            {
+                await host.StartAsync();
+                using (ActivitySource source = new("logpush.test"))
+                using (Activity? activity = source.StartActivity("op"))
+                {
+#pragma warning disable CA1848
+                    host.Services.GetRequiredService<ILogger<TelemetryTests>>().LogError("one record");
+#pragma warning restore CA1848
+                }
+
+                await host.StopAsync();
+            } // disposing the host flushes every exporter
+
+            await collector.StopAsync();
+
+            Assert.Contains("/opentelemetry.proto.collector.trace.v1.TraceService/Export", called);
+            Assert.Contains("/opentelemetry.proto.collector.metrics.v1.MetricsService/Export", called);
+            Assert.Equal(pushLogs, called.Contains("/opentelemetry.proto.collector.logs.v1.LogsService/Export"));
         }
 
         [Fact]

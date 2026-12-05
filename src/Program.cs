@@ -66,11 +66,13 @@ static int Run(string[] args, ServiceIdentity identity)
     // --- Traces, metrics and logs via OpenTelemetry, pushed over OTLP/gRPC (Alloy -> Tempo/Mimir/Loki) ---
     // Only when OTEL_EXPORTER_OTLP_ENDPOINT is an absolute http(s) URL (e.g. http://alloy:4317); OTEL_SDK_DISABLED=true
     // forces it off (see TelemetryConfig). Unset, empty or malformed means off: nothing is registered.
+    // OTEL_LOGS_EXPORTER=none leaves the logs on stdout only (the cluster collects them there, OB-7).
     Uri? otlpEndpoint = TelemetryConfig.OtlpEndpoint(Environment.GetEnvironmentVariable);
+    bool pushLogs = TelemetryConfig.PushLogs(Environment.GetEnvironmentVariable);
     if (otlpEndpoint is not null)
     {
         int metricIntervalMs = int.TryParse(Environment.GetEnvironmentVariable("OTEL_METRIC_EXPORT_INTERVAL"), out int ms) ? ms : 15000;
-        _ = builder.Services.AddEverlyTelemetry(identity, otlpEndpoint, metricIntervalMs);
+        _ = builder.Services.AddEverlyTelemetry(identity, otlpEndpoint, metricIntervalMs, pushLogs);
     }
 
     // --- App ---
@@ -89,7 +91,7 @@ static int Run(string[] args, ServiceIdentity identity)
         new KeyValuePair<string, object?>[]
         {
             new("commit", identity.Commit),
-            new("telemetry", otlpEndpoint is null ? "off" : $"on (OTLP {otlpEndpoint})"),
+            new("telemetry", TelemetryConfig.Describe(otlpEndpoint, pushLogs)),
             new("profiling", ProfilingConfig.Describe(Environment.GetEnvironmentVariable)),
         },
         null,
