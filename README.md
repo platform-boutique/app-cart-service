@@ -13,7 +13,7 @@ Part of the [platform-demo](https://github.com/platform-boutique) platform — m
 | **Protocol / port** | gRPC (HTTP/2 cleartext) on `7070` |
 | **Metrics** | Pushed over OTLP/gRPC (OpenTelemetry .NET) → Alloy → Mimir; no scrape endpoint |
 | **Health** | Standard `grpc.health.v1.Health/Check` on `7070` — **reports `NOT_SERVING` when Redis is unreachable** |
-| **State** | Redis (`cart-redis:6379`). Service is stateless |
+| **State** | Redis or Valkey (`REDIS_ADDR`; plain, TLS with a password, cluster mode). Service is stateless |
 | **Depends on** | Redis (hard runtime dependency); optional OTLP collector |
 | **Called by** | `frontend` (all cart operations), `checkout-service` (`GetCart`, `EmptyCart`) |
 | **gRPC reflection** | Enabled — `grpcurl` works without `-proto` |
@@ -52,13 +52,15 @@ Errors from the storage layer carry a generic text, never the Redis exception (t
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `REDIS_ADDR` | **Yes** | — | StackExchange.Redis configuration string, e.g. `cart-redis:6379`. Unset: the process prints one JSON error line (`startup failed`) and exits with code 1. Extra options go after commas: `cart-redis:6379,password=<secret>,ssl=false` |
+| `REDIS_ADDR` | **Yes** | — | StackExchange.Redis configuration string. Plain: `cart-redis:6379`. TLS and password: `host:6379,ssl=true,user=<user>,password=<password>` (`user` only with ACL users; the password must not contain a comma; keep the whole string in a Secret). Cluster mode needs nothing extra; do not set `defaultDatabase`. Unset or not parsable: one JSON error line (`startup failed`, the string is not repeated) and exit code 1. See [ADR 4](docs/adr/0004-redis-connection-tls-and-cluster-mode.md) |
+| `SSL_CERT_FILE` | No | — | Standard OpenSSL variable: a PEM file with a private CA for a TLS Redis (the local secure setup). Not needed for a publicly trusted certificate |
 | `REDIS_TIMEOUT_MS` | No | `2000` | Upper bound in milliseconds for the Redis work of ONE cart RPC (both round trips of `AddItem` together), 50 to 30000; the caller's own gRPC deadline still wins when it is shorter. Unset, empty, not a number or out of range means 2000 (a typo never removes the deadline). On expiry the RPC fails with `DEADLINE_EXCEEDED`. Covered by `RedisCartStoreFailureTests` |
 | `ASPNETCORE_ENVIRONMENT` | No | `Production` (in container) | Standard ASP.NET Core |
 | `Kestrel__Endpoints__Grpc__Url` | No | `http://0.0.0.0:7070` | Override the gRPC listener (standard .NET env-var-to-config mapping) |
 | `LOG_LEVEL` | No | `info` | `debug`, `info`, `warn`/`warning` or `error` (case-insensitive; anything else means `info`). Framework (`Microsoft.*`) categories stay at `warning` or above |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | No | unset (telemetry off) | OTLP/**gRPC** endpoint for **traces, metrics and logs** (scheme required), e.g. `http://alloy.monitoring.svc.cluster.local:4317`. Telemetry is on only when this is an absolute http(s) URL; empty or malformed means off, never a crash (covered by `TelemetryConfigTests`). The legacy `COLLECTOR_SERVICE_ADDR` is removed. The `starting` log line says whether telemetry is on |
 | `OTEL_SDK_DISABLED` | No | — | `true` (trimmed, case-insensitive) forces telemetry off even with an endpoint set (the legacy `ENABLE_TRACING` is removed and ignored) |
+| `OTEL_LOGS_EXPORTER` | No | — | `none` (trimmed, case-insensitive) stops the OTLP push of the logs; traces and metrics are pushed as before and the logs stay on stdout. Set it where stdout is collected (the cluster). Any other value changes nothing. The `starting` line says when logs are not pushed |
 | `OTEL_METRIC_EXPORT_INTERVAL` | No | `15000` | Milliseconds between metric pushes |
 | `OTEL_SERVICE_NAME` | No | `cart-service` | `service.name` (also the `service` field of every log line); keep the default, dashboards depend on it |
 | `SERVICE_VERSION` | No | assembly version, else `dev` | `service.version` and the `version` log field. Chain: `SERVICE_VERSION`, then the assembly informational version (set at build with `-p:Version=...`; the csproj placeholder `0.0.0-dev` counts as unset), then `dev` |
@@ -76,9 +78,9 @@ Notes:
 - Ports are defined in [`src/appsettings.json`](src/appsettings.json): Kestrel `Grpc` = `Http2` on 7070. The image also sets `ASPNETCORE_HTTP_PORTS=7070`, but explicit Kestrel endpoints take precedence. There is no plain `PORT` variable.
 - Profiling is a native CLR profiler (Grafana Pyroscope .NET profiler 1.6.1, installed in `/opt/pyroscope` of the image). It is loaded only when `container/entrypoint.sh` sees a valid `PYROSCOPE_ADDR`; a plain `dotnet run` never loads it. Application name `OTEL_SERVICE_NAME`, labels `service_name`, `version`, `environment`. CPU profiles only. See [Observability](docs/observability.md).
 - The profiler's own diagnostics go to a rotating log file in `/tmp` (`DD_TRACE_LOG_DIRECTORY`), not to stdout or stderr, so the service log stays one JSON object per line (`PYROSCOPE_LOG_STDERR=true` prints them on stderr when debugging). With a read-only root filesystem and no writable `/tmp` the profiler runs without a log file; the service and the profile upload are not affected (run on 2026-11-22, see [Observability](docs/observability.md)).
-- Redis is connected to lazily on first use, so the process starts even if Redis is down — it just reports `NOT_SERVING` and fails RPCs until Redis is reachable.
-- Telemetry is **pushed**, not scraped: traces, metrics and logs share one OTLP/gRPC endpoint (Alloy). There is no `/metrics` endpoint and no scrape port. `service.instance.id` is the pod hostname, so replicas stay distinct in Mimir.
-- Every OTLP export has a 2 s deadline and the host drains for at most 3 s on SIGTERM, so the process exits well within 10 s even when the collector accepts connections and never answers (measured, see [docs/observability.md](docs/observability.md)).
+- Redis is connected to lazily on first use, so the process starts even if Redis is down — it just reports `NOT_SERVING` and fails RPCs until Redis is reachable. Why a connection attempt failed is logged (`Redis connection attempt failed`).
+- Telemetry is **pushed**, not scraped: traces, metrics and (unless `OTEL_LOGS_EXPORTER=none`) logs share one OTLP/gRPC endpoint (Alloy). There is no `/metrics` endpoint and no scrape port. `service.instance.id` is the pod hostname, so replicas stay distinct in Mimir.
+- Every OTLP export has a 2 s deadline and the host drains in-flight calls for at most 3 s on SIGTERM (longer than the default `REDIS_TIMEOUT_MS` of 2 s). Measured stop times are in [Operations](docs/operations.md#shutdown).
 
 ## Container image
 
@@ -146,7 +148,16 @@ resources:
   limits:   { cpu: "1", memory: 256Mi }
 ```
 
-**Config / secrets:** `REDIS_ADDR` is not secret while Redis has no password. If you add auth, put the *whole* `REDIS_ADDR` string (it embeds `password=…`) in a `Secret` and use `secretKeyRef`.
+**Config / secrets:** `REDIS_ADDR` is not secret while Redis has no password. With a password put the *whole* `REDIS_ADDR` string (it embeds `password=…`) in a `Secret` and use `secretKeyRef`.
+
+**TLS Redis with a user (ElastiCache Serverless Valkey, planned; not yet run there):**
+
+- `REDIS_ADDR=<endpoint>:6379,ssl=true,user=<user>,password=<password>` from the Secret; a password without commas; no database number.
+- No `SSL_CERT_FILE` and no mounted CA: the certificate is publicly trusted (not verified against ElastiCache).
+- Access string of the user, verified on a local Valkey 8.1 cluster: `on ~* +@read +@write +@connection -@dangerous +info +cluster|nodes`.
+- Network egress to the cache on TCP 6379, and 6380, which ElastiCache Serverless uses for reads according to AWS (not verified here).
+- `OTEL_LOGS_EXPORTER=none` where stdout is collected.
+- `terminationGracePeriodSeconds` 30 is enough ([stop times](docs/operations.md#shutdown)).
 
 **Telemetry:** pushed, not scraped — OTLP/gRPC to Alloy (`global.monitoring.otlpEndpoint`); profiles are pushed to Pyroscope (`PYROSCOPE_ADDR`, off when unset; the Pyroscope .NET profiler loaded by the image entrypoint). Metrics carry `job="cart-service"` and `instance=<pod>`; no scrape annotations or `ServiceMonitor` are needed.
 
@@ -162,10 +173,10 @@ and was verified under the `restricted` Pod Security Standard on the earlier loc
 |---|---|---|
 | **Traces** | OpenTelemetry .NET: ASP.NET Core + HttpClient instrumentation, plus a manual client span per Redis operation (`redis AddItem`/`GetCart`/`EmptyCart`, source `Everly.Cart`, `db.system.name=redis`, no ids on the span, errors recorded as status + exception event; the StackExchange.Redis instrumentation package is not used: it needs the connection multiplexer, which the cache client creates internally, so using it means owning the connection first), OTLP/gRPC exporter (batch processor, bounded queue, 2 s export deadline) | Alloy `:4317` → Tempo |
 | **Metrics** | OpenTelemetry .NET: ASP.NET Core, Kestrel, gRPC server and runtime instrumentation, `PeriodicExportingMetricReader` over OTLP/gRPC every 15 s, plus `build_info{service,version,commit}`. Pushed over OTLP; there is no scrape endpoint | Alloy → Mimir |
-| **Logs** | One JSON object per line on stdout (below) **and** the OTel logging provider over OTLP/gRPC | Alloy → Loki |
+| **Logs** | One JSON object per line on stdout (below) **and**, unless `OTEL_LOGS_EXPORTER=none`, the OTel logging provider over OTLP/gRPC | Alloy → Loki |
 | **Profiles** | Continuous CPU profiles with the Grafana Pyroscope .NET profiler (native CLR profiler, release 1.6.1), pushed directly to Pyroscope; on only with `PYROSCOPE_ADDR` (off when unset, `OTEL_SDK_DISABLED=true` and `ENABLE_PROFILING=0` force it off). Application name = `OTEL_SERVICE_NAME`, so `service_name=cart-service`, plus the labels `version` and `environment`; no span-profile link | Pyroscope `:4040` |
 
-**Log line shape** (same as the Go services): `timestamp` (RFC3339 UTC, microseconds), `severity` (`debug`, `info`, `warning`, `error`), `message`, `service`, `version`, then only when present `trace_id` and `span_id` (hex; taken from the current `Activity`, so they appear for lines written while a request is being handled and are absent otherwise), `request_id` (from an `x-request-id` gRPC header, none is sent today), `error` (`Type: message`, no stack trace) and the allow-listed `commit`, `telemetry` and `profiling` on the `starting` line. Anything else in the log state is dropped. An uncaught startup error is one JSON line on stdout (`startup failed`) and exit code 1.
+**Log line shape** (same as the Go services): `timestamp` (RFC3339 UTC, microseconds), `severity` (`debug`, `info`, `warning`, `error`), `message`, `service`, `version`, then only when present `trace_id` and `span_id` (hex; taken from the current `Activity`, so they appear for lines written while a request is being handled and are absent otherwise), `request_id` (from an `x-request-id` gRPC header, none is sent today), `error` (`Type: message`), `stack` (only for an exception with a stack trace: the whole exception text with its frames and inner exceptions, newlines escaped inside the string), `session` on the per-call lines, and the allow-listed `commit`, `telemetry` and `profiling` on the `starting` line. Anything else in the log state is dropped. An uncaught startup error is one JSON line on stdout (`startup failed`) and exit code 1; an exception nobody catches later, on any thread, is one line (`uncaught exception`) and exit code 1. A crash of the runtime itself (out of memory, native fault) is printed by the runtime as plain text on stderr and cannot be turned into JSON by the service.
 
 ```json
 {"timestamp":"2026-11-14T00:13:05.270351Z","severity":"info","message":"starting","service":"cart-service","version":"9.9.9","commit":"abc1234","telemetry":"on (OTLP http://127.0.0.1:14317/)","profiling":"off"}
@@ -177,7 +188,21 @@ Metric names the dashboard uses: `http_server_request_duration_seconds_{bucket,c
 
 Every series carries `job="cart-service"` (from `service.name`) and `instance=<pod name>` (`service.instance.id`), which is what the Grafana dashboards select on. Logs land in Loki with `service_name="cart-service"`; the `trace_id` in the stdout line links to the trace in Tempo.
 
-Logging what: the per-call lines log the cart owner's `userId` (an anonymous session id, not an email or name) and product ids; no card data, credentials or tokens pass through this service.
+Logging what: the per-call lines log `session`, the first 8 hex characters of the SHA-256 of `user_id` (never the id itself: for an anonymous visitor it is the session cookie), plus product ids and quantities ([ADR 5](docs/adr/0005-logs-carry-a-session-fingerprint.md)). Spans carry no ids. The Redis password and `REDIS_ADDR` are never written. No card data passes through this service.
+
+Redis connection lines: `Redis connection attempt failed` (error, with the reason in `error` and `stack`, for example `WRONGPASS`, `UntrustedRoot` or `RemoteCertificateNameMismatch`), `Redis connection lost (...)` (warning) and `Redis connection restored (...)` (info).
+
+## Redis with TLS and cluster mode
+
+The same integration tests cover a TLS server and a cluster; only the environment differs:
+
+```bash
+# TLS + password with a private CA; sslHost names the certificate when connecting by IP address
+SSL_CERT_FILE=<ca.crt> REDIS_ADDR='<ip>:6379,ssl=true,sslHost=<name in the certificate>,password=<password>' \
+  dotnet test tests/cartservice.tests.csproj
+```
+
+The local shop has a TLS Valkey with a password (`local/compose.secure.yaml` in the workspace, certificates from `local/secure/gen-secrets.sh`). For cluster mode, 2026-12-05: three `valkey/valkey:8.1.12-alpine` containers on a Docker network with `port 0`, `tls-port 6379`, `tls-cluster yes`, `cluster-enabled yes` and a certificate naming the configuration host, joined with `valkey-cli --tls --cluster create`. The cases and their results are in [ADR 4](docs/adr/0004-redis-connection-tls-and-cluster-mode.md).
 
 ## Running locally
 
@@ -216,20 +241,20 @@ grpcurl -plaintext localhost:7070 grpc.health.v1.Health/Check   # NOT_SERVING if
 
 Requirements: .NET 10 SDK (`global.json` asks for 10.0.100 and rolls forward; the host has 10.0.115), Docker for the image and the Redis integration test, Python 3.12 for the docs check. The commands below are the ones the shared pipeline (`platform-demo-workflows`, `service-ci-dotnet`) runs, so a failure can be reproduced without pushing. `Running locally` above has the run commands.
 
-| Step | Command | Result on 2026-11-22 |
+| Step | Command | Result on 2026-12-05 (host SDK 10.0.115) |
 |---|---|---|
-| Format | `dotnet format cartservice.sln --verify-no-changes` | run in `mcr.microsoft.com/dotnet/sdk:10.0`, exit 0 |
-| Build | `CI=true dotnet build cartservice.sln --configuration Release /warnaserror` (locked restore) | run in the SDK container: 0 warnings, 0 errors |
-| Unit tests | `dotnet test tests/cartservice.tests.csproj` (the Redis integration tests skip without `REDIS_ADDR`, the E2E tests skip without a reachable service) | run on the host SDK (10.0.115): 159 passed, 11 skipped |
-| Integration tests (Redis) | `REDIS_ADDR=127.0.0.1:56391 dotnet test tests/cartservice.tests.csproj` against a throwaway `redis:7-alpine` (`docker run -d --rm --name <unique name> --memory 128m -p 127.0.0.1:56391:6379 redis:7-alpine`, remove it afterwards) | run in the SDK container: 165 passed, 5 skipped (the E2E tests); the container was removed afterwards |
-| End-to-end tests | `GRPC_HOST=127.0.0.1:57071 dotnet test tests/cartservice.tests.csproj --filter FullyQualifiedName~E2E` against the built image (throwaway Redis + the image, profiling on, both removed afterwards) | run: 5 passed |
-| Vulnerable packages | `dotnet list src/cartservice.csproj package --vulnerable --include-transitive` | run: no vulnerable packages |
-| Image | `docker build --platform linux/amd64 --build-arg SERVICE_VERSION=final-test --build-arg SERVICE_COMMIT=<sha> -t platform-demo/cart-service:local .` | run: built (110 MB content, 387 MB disk), user `10001:10001`, exec-form healthcheck healthy, starts and exits 0 on stop with and without `PYROSCOPE_ADDR` |
-| Image scan | `trivy image --severity CRITICAL,HIGH --exit-code 1 platform-demo/cart-service:local` (aquasec/trivy 0.76.1) | run: 0 vulnerabilities, exit 0 |
-| Whole shop | `SKIP_BUILD=1 OBSERVABILITY=1 local/up.sh`, `local/smoke.sh` three times, `local/verify-signals.py` | run: smoke passed 3 times (87 PASS each); verify-signals shows traces, logs, log+trace_id, metrics and profiles for cart-service (the only open cell of the matrix is review-service log+trace_id, which needs a posted review); see [Observability](docs/observability.md) |
-| Secret scan | `pre-commit run --all-files` (`.pre-commit-config.yaml`, gitleaks) or `gitleaks git --redact` | run with the gitleaks binary of the pre-commit cache (`gitleaks git --redact`, full history of the branch): no leaks found |
-| Workflow lint | `actionlint` | run (actionlint from `~/.local/bin`), no findings |
-| Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1, Python 3.12 venv) and the link check `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` (relative links in `README.md` and `docs/`) | run, both passed (31 links, 0 broken) |
+| Format | `dotnet tool restore && dotnet format --verify-no-changes --verbosity diagnostic` | exit 0 |
+| Build | `CI=true dotnet build cartservice.sln --configuration Release /warnaserror` (locked restore) | 0 warnings, 0 errors |
+| Unit tests | `CI=true dotnet test tests/cartservice.tests.csproj --configuration Release --filter "FullyQualifiedName!~Integration&FullyQualifiedName!~E2E"` | 191 passed |
+| Integration tests | `REDIS_ADDR=<address>:6379 dotnet test tests/cartservice.tests.csproj` against a throwaway container | 197 passed, 5 skipped (the E2E tests) on each of: `redis:7-alpine`, `valkey:8.1.12-alpine`, Valkey with TLS and a password, a 3 node Valkey cluster with TLS and an ACL user (see "Redis with TLS and cluster mode") |
+| End-to-end tests | `GRPC_HOST=<address>:7070 dotnet test tests/cartservice.tests.csproj --filter FullyQualifiedName~E2E` against the built image | 5 passed |
+| Vulnerable packages | `dotnet list src/cartservice.csproj package --vulnerable --include-transitive` | no vulnerable packages |
+| Image | `docker build --platform linux/amd64 --build-arg SERVICE_VERSION=final-test --build-arg SERVICE_COMMIT=<sha> -t <tag> .` | built; user `10001:10001`, healthcheck healthy, with `--read-only`, exit 0 on stop |
+| Image scan | `trivy image --severity CRITICAL,HIGH --exit-code 1 <tag>` (Trivy 0.76.0, database of 2026-12-04) | 0 findings |
+| Secret scan | `gitleaks` through the pre-commit hook on each commit | passed |
+| Workflow lint | `actionlint` | no findings |
+| Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1) and `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` | both passed (46 links, 0 broken) |
+| Not run on 2026-12-05 | the pipeline's Semgrep job, the full gitleaks history scan, shellcheck (no shell script changed), the whole shop with `local/` (last run 2026-11-22, before these changes), anything on AWS | |
 
 ## Project structure
 
@@ -237,6 +262,7 @@ Requirements: .NET 10 SDK (`global.json` asks for 10.0.100 and rolls forward; th
 ├── src/
 │   ├── Program.cs                 # DI, Redis cache, gRPC + reflection, JSON logs, OTel (traces/metrics/logs), endpoints
 │   ├── JsonLog.cs, JsonLogFormatter.cs  # the one stdout log shape (OBS-30)
+│   ├── SessionFingerprint.cs, RedactedException.cs  # no user id in logs and spans (ADR 5)
 │   ├── ServiceIdentity.cs         # name, version chain, commit, environment, instance id
 │   ├── TelemetryConfig.cs, TelemetryExtensions.cs  # OTLP on/off contract, resource, build_info, export deadlines
 │   ├── HealthProbe.cs             # `cartservice healthcheck` (container HEALTHCHECK, TCP connect)
@@ -250,6 +276,8 @@ Requirements: .NET 10 SDK (`global.json` asks for 10.0.100 and rolls forward; th
 │   │   └── HealthCheckService.cs  # grpc.health.v1 implementation (pings Redis)
 │   └── store/
 │       ├── ICartStore.cs
+│       ├── RedisSettings.cs       # REDIS_ADDR parsed once at startup
+│       ├── RedisConnection.cs     # opens the connection, logs why it fails
 │       └── RedisCartStore.cs      # IDistributedCache-backed store
 ├── container/entrypoint.sh        # image entrypoint: loads the Pyroscope .NET profiler only when PYROSCOPE_ADDR is valid
 ├── Dockerfile                     # sdk:10.0 builder + profiler stage -> aspnet:10.0 runtime
@@ -263,4 +291,5 @@ Requirements: .NET 10 SDK (`global.json` asks for 10.0.100 and rolls forward; th
 
 - Carts never expire (no TTL) and `AddItem` is not atomic.
 - Health is Redis-coupled; see probe guidance above.
-- Logs are one JSON object per line on stdout through `JsonLogFormatter` (the one log shape of the standards); framework (`Microsoft.*`) categories stay at `warning` or above.
+- ElastiCache Serverless has not been tried; TLS, a password and cluster mode were verified against local Valkey only ([ADR 4](docs/adr/0004-redis-connection-tls-and-cluster-mode.md)).
+- Logs are one JSON object per line on stdout through `JsonLogFormatter` (the one log shape of the standards); framework (`Microsoft.*`) categories stay at `warning` or above; a crash of the runtime itself (out of memory, native fault) is plain text on stderr.

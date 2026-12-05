@@ -4,10 +4,10 @@
 |---|---|---|
 | **Traces** | OpenTelemetry .NET: ASP.NET Core + HttpClient instrumentation, plus a manual client span per Redis operation (`redis AddItem`/`GetCart`/`EmptyCart`, source `Everly.Cart`, `db.system.name=redis`, no ids on the span, errors recorded as status + exception event; the StackExchange.Redis instrumentation package is not used: it needs the connection multiplexer, which the cache client creates internally, so using it means owning the connection first), OTLP/gRPC exporter (batch processor, bounded queue, 2 s export deadline) | Alloy `:4317` → Tempo |
 | **Metrics** | OpenTelemetry .NET: ASP.NET Core, Kestrel, gRPC server and runtime instrumentation, `PeriodicExportingMetricReader` over OTLP/gRPC every 15 s, plus `build_info{service,version,commit}`. Pushed over OTLP; there is no scrape endpoint | Alloy → Mimir |
-| **Logs** | One JSON object per line on stdout (below) **and** the OTel logging provider over OTLP/gRPC | Alloy → Loki |
+| **Logs** | One JSON object per line on stdout (below) **and**, unless `OTEL_LOGS_EXPORTER=none`, the OTel logging provider over OTLP/gRPC | Alloy → Loki |
 | **Profiles** | Continuous CPU profiles with the Grafana Pyroscope .NET profiler (native CLR profiler, release 1.6.1), pushed directly to Pyroscope; on only with `PYROSCOPE_ADDR` (off when unset, `OTEL_SDK_DISABLED=true` and `ENABLE_PROFILING=0` force it off). Application name = `OTEL_SERVICE_NAME`, so `service_name=cart-service`, plus the labels `version` and `environment`; no span-profile link | Pyroscope `:4040` |
 
-**Log line shape** (same as the Go services): `timestamp` (RFC3339 UTC, microseconds), `severity` (`debug`, `info`, `warning`, `error`), `message`, `service`, `version`, then only when present `trace_id` and `span_id` (hex; taken from the current `Activity`, so they appear for lines written while a request is being handled and are absent otherwise), `request_id` (from an `x-request-id` gRPC header, none is sent today), `error` (`Type: message`, no stack trace) and the allow-listed `commit`, `telemetry` and `profiling` on the `starting` line. Anything else in the log state is dropped. An uncaught startup error is one JSON line on stdout (`startup failed`) and exit code 1.
+**Log line shape** (same as the Go services): `timestamp` (RFC3339 UTC, microseconds), `severity` (`debug`, `info`, `warning`, `error`), `message`, `service`, `version`, then only when present `trace_id` and `span_id` (hex; taken from the current `Activity`, so they appear for lines written while a request is being handled and are absent otherwise), `request_id` (from an `x-request-id` gRPC header, none is sent today), `error` (`Type: message`), `stack` (only for an exception with a stack trace: the whole exception text with its frames and inner exceptions, newlines escaped inside the string), `session` on the per-call lines, and the allow-listed `commit`, `telemetry` and `profiling` on the `starting` line. Anything else in the log state is dropped. An uncaught startup error is one JSON line on stdout (`startup failed`) and exit code 1; an exception nobody catches later, on any thread, is one line (`uncaught exception`) and exit code 1. A crash of the runtime itself (out of memory, native fault) is printed by the runtime as plain text on stderr and cannot be turned into JSON by the service.
 
 ```json
 {"timestamp":"2026-11-14T00:13:05.270351Z","severity":"info","message":"starting","service":"cart-service","version":"9.9.9","commit":"abc1234","telemetry":"on (OTLP http://127.0.0.1:14317/)","profiling":"off"}
@@ -19,7 +19,9 @@ Metric names the dashboard uses: `http_server_request_duration_seconds_{bucket,c
 
 Every series carries `job="cart-service"` (from `service.name`) and `instance=<pod name>` (`service.instance.id`), which is what the Grafana dashboards select on. Logs land in Loki with `service_name="cart-service"`; the `trace_id` in the stdout line links to the trace in Tempo.
 
-Logging what: the per-call lines log the cart owner's `userId` (an anonymous session id, not an email or name) and product ids; no card data, credentials or tokens pass through this service.
+Logging what: the per-call lines log `session`, the first 8 hex characters of the SHA-256 of `user_id` (never the id itself: for an anonymous visitor it is the session cookie), plus product ids and quantities ([ADR 5](adr/0005-logs-carry-a-session-fingerprint.md)). Spans carry no ids. The Redis password and `REDIS_ADDR` are never written. No card data passes through this service.
+
+Redis connection lines: `Redis connection attempt failed` (error, with the reason in `error` and `stack`, for example `WRONGPASS`, `UntrustedRoot` or `RemoteCertificateNameMismatch`), `Redis connection lost (...)` (warning) and `Redis connection restored (...)` (info).
 
 ## Shutdown and the collector (CODE-04, OBS-04)
 
@@ -33,6 +35,8 @@ What was run (2026-11-14, .NET 10 SDK container, `--network host`):
 - `LOG_LEVEL=warn`: the `info` lines (including `starting`) are not written.
 
 Not run: the stack in `local/` (the compose stack was stopped on purpose), so the Loki and Tempo side of the trace links is not verified here.
+
+What was run (2026-12-05, built image, throwaway containers): see the stop times in [Operations](operations.md#shutdown). `OTEL_LOGS_EXPORTER=none` is covered by `TelemetryTests.LogPush_CanBeSwitchedOff_TracesAndMetricsStay`: a stand-in OTLP/gRPC collector receives the trace and metrics calls in both settings and the logs call only without the switch. Not run: a real collector or Loki.
 
 ## Profiling (OBS-40)
 

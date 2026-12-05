@@ -22,8 +22,8 @@ sequenceDiagram
     participant R as Redis
     C->>S: AddItem(user_id, item)
     Note over S: validate (non-empty ids up to 128 chars, quantity 1-100, total per product at most 1000)
-    S->>R: GET user_id
-    S->>R: SET user_id (read-modify-write, not atomic)
+    S->>R: HMGET user_id
+    S->>R: HMSET user_id (read-modify-write, not atomic)
     S-->>C: Empty
 ```
 
@@ -36,7 +36,8 @@ Both Redis round trips of one `AddItem` share the budget `REDIS_TIMEOUT_MS` (def
 | `src/Program.cs` | DI, Redis cache, gRPC with reflection, JSON console logs, OpenTelemetry, endpoints |
 | `src/services/CartService.cs`, `CartValidation.cs` | the handlers and the input rules |
 | `src/services/HealthCheckService.cs` | `grpc.health.v1`, `NOT_SERVING` while Redis does not answer a ping |
-| `src/store/` | `ICartStore` and the `IDistributedCache`-backed `RedisCartStore`, the timeout option |
+| `src/store/` | `ICartStore` and the `IDistributedCache`-backed `RedisCartStore`, the timeout option, `RedisSettings` (`REDIS_ADDR`) and `RedisConnection` (connection log lines) |
+| `src/SessionFingerprint.cs`, `RedactedException.cs` | what logs and spans show instead of the user id |
 | `container/entrypoint.sh`, `src/ProfilingConfig.cs` | the image entrypoint that loads the Pyroscope .NET profiler only when `PYROSCOPE_ADDR` is valid, and the same rule as a C# function for the `starting` log line |
 | `src/JsonLog*.cs`, `ServiceIdentity.cs`, `TelemetryConfig.cs`, `TelemetryExtensions.cs`, `RequestIdInterceptor.cs` | one JSON log shape, service identity, telemetry contract and export deadlines, request id into the logging scope |
 | `src/HealthProbe.cs` | `cartservice healthcheck`: the container HEALTHCHECK (TCP connect, no shell needed) |
@@ -44,4 +45,4 @@ Both Redis round trips of one `AddItem` share the budget `REDIS_TIMEOUT_MS` (def
 
 ## Decisions
 
-[ADR 1](adr/0001-redis-cart-without-ttl.md), [ADR 2](adr/0002-profiling-with-the-pyroscope-dotnet-profiler.md), [ADR 3](adr/0003-proto-package-stays-hipstershop.md).
+[ADR 1](adr/0001-redis-cart-without-ttl.md), [ADR 2](adr/0002-profiling-with-the-pyroscope-dotnet-profiler.md), [ADR 3](adr/0003-proto-package-stays-hipstershop.md), [ADR 4](adr/0004-redis-connection-tls-and-cluster-mode.md), [ADR 5](adr/0005-logs-carry-a-session-fingerprint.md).
