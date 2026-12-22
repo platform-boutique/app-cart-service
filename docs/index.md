@@ -37,7 +37,7 @@ flowchart LR
 | **Protocol / port** | gRPC (HTTP/2 cleartext) on `7070` |
 | **Metrics** | Pushed over OTLP/gRPC (OpenTelemetry .NET) → Alloy → Mimir; no scrape endpoint |
 | **Health** | Standard `grpc.health.v1.Health/Check` on `7070` — **reports `NOT_SERVING` when Redis is unreachable** |
-| **State** | Redis (`cart-redis:6379`). Service is stateless |
+| **State** | Redis or Valkey (`REDIS_ADDR`; plain, TLS with a password, cluster mode). Service is stateless |
 | **Depends on** | Redis (hard runtime dependency); optional OTLP collector |
 | **Called by** | `frontend` (all cart operations), `checkout-service` (`GetCart`, `EmptyCart`) |
 | **gRPC reflection** | Enabled — `grpcurl` works without `-proto` |

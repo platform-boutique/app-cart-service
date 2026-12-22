@@ -1,6 +1,8 @@
 using cartservice;
 using cartservice.services;
 using cartservice.store;
+using Microsoft.Extensions.Caching.StackExchangeRedis;
+using StackExchange.Redis;
 
 // `cartservice healthcheck` is the container HEALTHCHECK: a TCP connect to the gRPC port, no host, no telemetry.
 if (args is [HealthProbe.Command])
@@ -9,7 +11,9 @@ if (args is [HealthProbe.Command])
 }
 
 // Uncaught startup errors (missing REDIS_ADDR, port in use, ...) are one JSON line on stdout, exit code 1.
+// So is an exception nobody catches later, on any thread.
 ServiceIdentity identity = ServiceIdentity.FromProcess();
+JsonLog.ReportUnhandledExceptions(identity);
 try
 {
     return Run(args, identity);
@@ -42,9 +46,15 @@ static int Run(string[] args, ServiceIdentity identity)
     string redisAddr = Environment.GetEnvironmentVariable("REDIS_ADDR")
         ?? throw new InvalidOperationException("REDIS_ADDR environment variable is not set.");
 
-    builder.Services.AddStackExchangeRedisCache(options =>
+    // Parsed here, so a bad string stops the start (without echoing it) and exception texts carry no keys (RedisSettings).
+    ConfigurationOptions redisOptions = RedisSettings.Parse(redisAddr);
+
+    builder.Services.AddStackExchangeRedisCache(_ => { });
+    // The connection is still opened on first use; opening it ourselves is what lets RedisConnection log why it fails.
+    _ = builder.Services.AddOptions<RedisCacheOptions>().Configure<ILoggerFactory>((options, loggers) =>
     {
-        options.Configuration = redisAddr;
+        ILogger logger = loggers.CreateLogger(typeof(RedisConnection).FullName!);
+        options.ConnectionMultiplexerFactory = () => RedisConnection.ConnectAsync(redisOptions, logger);
     });
 
     // Register both the concrete type (for Redis health-check) and the abstraction (for CartService).
@@ -60,11 +70,13 @@ static int Run(string[] args, ServiceIdentity identity)
     // --- Traces, metrics and logs via OpenTelemetry, pushed over OTLP/gRPC (Alloy -> Tempo/Mimir/Loki) ---
     // Only when OTEL_EXPORTER_OTLP_ENDPOINT is an absolute http(s) URL (e.g. http://alloy:4317); OTEL_SDK_DISABLED=true
     // forces it off (see TelemetryConfig). Unset, empty or malformed means off: nothing is registered.
+    // OTEL_LOGS_EXPORTER=none leaves the logs on stdout only (the cluster collects them there, OB-7).
     Uri? otlpEndpoint = TelemetryConfig.OtlpEndpoint(Environment.GetEnvironmentVariable);
+    bool pushLogs = TelemetryConfig.PushLogs(Environment.GetEnvironmentVariable);
     if (otlpEndpoint is not null)
     {
         int metricIntervalMs = int.TryParse(Environment.GetEnvironmentVariable("OTEL_METRIC_EXPORT_INTERVAL"), out int ms) ? ms : 15000;
-        _ = builder.Services.AddEverlyTelemetry(identity, otlpEndpoint, metricIntervalMs);
+        _ = builder.Services.AddEverlyTelemetry(identity, otlpEndpoint, metricIntervalMs, pushLogs);
     }
 
     // --- App ---
@@ -83,7 +95,7 @@ static int Run(string[] args, ServiceIdentity identity)
         new KeyValuePair<string, object?>[]
         {
             new("commit", identity.Commit),
-            new("telemetry", otlpEndpoint is null ? "off" : $"on (OTLP {otlpEndpoint})"),
+            new("telemetry", TelemetryConfig.Describe(otlpEndpoint, pushLogs)),
             new("profiling", ProfilingConfig.Describe(Environment.GetEnvironmentVariable)),
         },
         null,

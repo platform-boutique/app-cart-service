@@ -18,7 +18,7 @@ namespace cartservice.tests.Integration
 
         private static RedisCartStore BuildStore()
         {
-            RedisCacheOptions opts = new() { Configuration = RedisAddr };
+            RedisCacheOptions opts = new() { ConfigurationOptions = RedisSettings.Parse(RedisAddr!) };
             IDistributedCache cache = new RedisCache(Options.Create(opts));
             return new RedisCartStore(cache, NullLogger<RedisCartStore>.Instance);
         }

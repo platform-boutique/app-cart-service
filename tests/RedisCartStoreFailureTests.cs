@@ -5,8 +5,10 @@ using Google.Protobuf;
 using Grpc.Core;
 using Hipstershop;
 using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using StackExchange.Redis;
 using Xunit;
 
 namespace cartservice.tests
@@ -192,6 +194,157 @@ namespace cartservice.tests
         {
             CartStoreOptions o = CartStoreOptions.FromEnvironment(name => name == "REDIS_TIMEOUT_MS" ? value : null);
             Assert.Equal(TimeSpan.FromMilliseconds(expectedMs), o.RedisTimeout);
+        }
+
+        // ── No user id in logs and spans (OB-13) ──────────────────────────────────
+
+        private const string UserId = "sess-Q0xPU0VEX1RPS0VOX1ZBTFVF";
+
+        /// <summary>The first 8 hex characters of SHA-256(UserId), computed outside the service (sha256sum).</summary>
+        private const string Fingerprint = "5f70f1e2";
+
+        [Fact]
+        public void Fingerprint_IsTheSameAsInTheFrontend() => Assert.Equal(Fingerprint, SessionFingerprint.Of(UserId));
+
+        [Fact]
+        public async Task EveryCall_LogsTheFingerprint_NeverTheUserId()
+        {
+            CapturingLogger logger = new();
+            Mock<IDistributedCache> cache = new();
+            RedisCartStore store = new(cache.Object, logger);
+
+            await store.AddItemAsync(UserId, "p1", 1, CancellationToken.None);
+            _ = await store.GetCartAsync(UserId, CancellationToken.None);
+            await store.EmptyCartAsync(UserId, CancellationToken.None);
+
+            Assert.Equal(3, logger.Entries.Count);
+            Assert.All(logger.Entries, e => AssertOnlyFingerprint(e.Text));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task FailedCall_NeitherLogNorSpanCarriesTheUserId(bool exceptionNamesTheKey)
+        {
+            // what a Redis client puts into its texts when it is allowed to: the command and its key
+            string text = exceptionNamesTheKey ? $"Timeout performing HMGET {UserId}" : "Timeout performing HMGET";
+            CapturingLogger logger = new();
+            RedisCartStore store = new(Failing(new TimeoutException(text, new InvalidOperationException(text))).Object, logger);
+            List<Activity> done = [];
+            using ActivityListener listener = new()
+            {
+                ShouldListenTo = s => s.Name is RedisCartStore.ActivitySourceName or "cartservice.tests",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = a => { lock (done) { done.Add(a); } },
+            };
+            ActivitySource.AddActivityListener(listener);
+            using ActivitySource testSource = new("cartservice.tests");
+            using Activity parent = testSource.StartActivity("test")!;
+
+            _ = await Assert.ThrowsAsync<RpcException>(() => store.GetCartAsync(UserId, CancellationToken.None));
+
+            Assert.Equal(2, logger.Entries.Count);
+            Assert.All(logger.Entries, e => AssertOnlyFingerprint(e.Text));
+            Exception logged = logger.Entries[1].Exception!;
+            Assert.Equal($"TimeoutException: {text.Replace(UserId, Fingerprint, StringComparison.Ordinal)}", JsonLog.ErrorString(logged));
+            Assert.DoesNotContain(UserId, logged.ToString(), StringComparison.Ordinal);
+            Assert.Contains("InvalidOperationException", JsonLog.StackString(logged), StringComparison.Ordinal);
+
+            List<Activity> spans;
+            lock (done)
+            {
+                spans = [.. done.Where(a => a.ParentSpanId == parent.SpanId)];
+            }
+
+            Activity span = Assert.Single(spans);
+            ActivityEvent exception = Assert.Single(span.Events, e => e.Name == "exception");
+            Dictionary<string, object?> tags = exception.Tags.ToDictionary(t => t.Key, t => t.Value);
+            Assert.Equal(typeof(TimeoutException).FullName, tags["exception.type"]);
+            Assert.All(tags.Values, v => Assert.DoesNotContain(UserId, v?.ToString() ?? string.Empty, StringComparison.Ordinal));
+            Assert.All(span.TagObjects, t => Assert.DoesNotContain(UserId, t.Value?.ToString() ?? string.Empty, StringComparison.Ordinal));
+        }
+
+        private static void AssertOnlyFingerprint(string text)
+        {
+            Assert.DoesNotContain(UserId, text, StringComparison.Ordinal);
+            Assert.Contains(Fingerprint, text, StringComparison.Ordinal);
+        }
+
+        /// <summary>Keeps the rendered message plus every structured value of each log call: what any provider could publish.</summary>
+        private sealed class CapturingLogger : ILogger<RedisCartStore>
+        {
+            public List<(string Text, Exception? Exception)> Entries { get; } = [];
+
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                string values = state is IEnumerable<KeyValuePair<string, object?>> pairs ? string.Join(' ', pairs.Select(p => p.Value)) : string.Empty;
+                lock (Entries) // the client's connection events log from other threads
+                {
+                    Entries.Add(($"{formatter(state, exception)} {values} {exception}", exception));
+                }
+            }
+        }
+
+        // ── REDIS_ADDR ────────────────────────────────────────────────────────────
+
+        [Fact]
+        public void RedisAddr_TlsUserAndPassword_AreRead_AndKeysStayOutOfExceptionTexts()
+        {
+            ConfigurationOptions o = RedisSettings.Parse("cache.example:6379,ssl=true,user=cart,password=s3cretValue");
+            Assert.True(o.Ssl);
+            Assert.Equal("cart", o.User);
+            Assert.Equal("s3cretValue", o.Password);
+            Assert.False(o.IncludeDetailInExceptions);
+        }
+
+        [Theory]
+        [InlineData("cache:6379,password=abc,SECRETPART=x")]
+        [InlineData("cache:6379,ssl=SECRETPART")]
+        [InlineData("cache:6379,connectTimeout=SECRETPART")]
+        [InlineData(",,")]
+        public void RedisAddr_Invalid_FailsWithoutRepeatingTheString(string value)
+        {
+            InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => RedisSettings.Parse(value));
+            Assert.Contains("REDIS_ADDR", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("SECRETPART", ex.ToString(), StringComparison.Ordinal);
+            Assert.Null(ex.InnerException);
+        }
+
+        // ── Connection ────────────────────────────────────────────────────────────
+
+        /// <summary>Port 1 of the loopback interface: nothing listens there.</summary>
+        private const string Unreachable = "127.0.0.1:1,password=s3cretValue,connectTimeout=200,connectRetry=1";
+
+        [Fact]
+        public async Task ConnectionAttemptThatFails_IsLoggedWithoutThePassword()
+        {
+            CapturingLogger logger = new();
+
+            _ = await Assert.ThrowsAsync<RedisConnectionException>(() => RedisConnection.ConnectAsync(RedisSettings.Parse(Unreachable), logger).WaitAsync(Guard));
+
+            (string text, Exception? exception) = Assert.Single(logger.Entries);
+            Assert.StartsWith("Redis connection attempt failed", text, StringComparison.Ordinal);
+            Assert.IsType<RedisConnectionException>(exception);
+            Assert.DoesNotContain("s3cretValue", text, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task CommandFailure_OfTheRealClient_NamesNeitherTheKeyNorThePassword()
+        {
+            // abortConnect=false: the client exists without a server, so a command fails with the client's own exception text
+            ConfigurationOptions options = RedisSettings.Parse($"{Unreachable},abortConnect=false,asyncTimeout=200");
+            using IConnectionMultiplexer redis = await RedisConnection.ConnectAsync(options, new CapturingLogger()).WaitAsync(Guard);
+
+            Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => redis.GetDatabase().HashGetAsync(UserId, "data").WaitAsync(Guard));
+
+            Assert.Matches("HM?GET", ex.ToString()); // the command is named ...
+            Assert.DoesNotContain(UserId, ex.ToString(), StringComparison.Ordinal); // ... its key is not
+            Assert.DoesNotContain("s3cretValue", ex.ToString(), StringComparison.Ordinal);
         }
 
         // ── Client span ───────────────────────────────────────────────────────────

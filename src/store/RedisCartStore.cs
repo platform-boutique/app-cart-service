@@ -17,22 +17,24 @@ namespace cartservice.store
         private readonly TimeSpan _timeout = (options ?? new CartStoreOptions()).RedisTimeout;
 
         // LoggerMessage delegates — CA1848
-        [LoggerMessage(Level = LogLevel.Information, Message = "AddItem called for userId={UserId} productId={ProductId} quantity={Quantity}")]
-        private static partial void LogAddItem(ILogger logger, string userId, string productId, int quantity);
+        // {Session} is SessionFingerprint.Of(userId), never the user id itself (OB-13).
+        [LoggerMessage(Level = LogLevel.Information, Message = "AddItem called for session={Session} productId={ProductId} quantity={Quantity}")]
+        private static partial void LogAddItem(ILogger logger, string session, string productId, int quantity);
 
-        [LoggerMessage(Level = LogLevel.Information, Message = "GetCart called for userId={UserId}")]
-        private static partial void LogGetCart(ILogger logger, string userId);
+        [LoggerMessage(Level = LogLevel.Information, Message = "GetCart called for session={Session}")]
+        private static partial void LogGetCart(ILogger logger, string session);
 
-        [LoggerMessage(Level = LogLevel.Information, Message = "EmptyCart called for userId={UserId}")]
-        private static partial void LogEmptyCart(ILogger logger, string userId);
+        [LoggerMessage(Level = LogLevel.Information, Message = "EmptyCart called for session={Session}")]
+        private static partial void LogEmptyCart(ILogger logger, string session);
 
         // The detail (Redis host, exception text) stays here; the client only gets the generic status of ToClientError.
-        [LoggerMessage(Level = LogLevel.Error, Message = "Cart storage {Operation} failed for userId={UserId}")]
-        private static partial void LogStoreError(ILogger logger, Exception ex, string operation, string userId);
+        [LoggerMessage(Level = LogLevel.Error, Message = "Cart storage {Operation} failed for session={Session}")]
+        private static partial void LogStoreError(ILogger logger, Exception ex, string operation, string session);
 
         public async Task AddItemAsync(string userId, string productId, int quantity, CancellationToken cancellationToken)
         {
-            LogAddItem(logger, userId, productId, quantity);
+            string session = SessionFingerprint.Of(userId);
+            LogAddItem(logger, session, productId, quantity);
 
             await RunAsync("AddItem", userId, cancellationToken, async ct =>
             {
@@ -72,7 +74,7 @@ namespace cartservice.store
 
         public Task<Cart> GetCartAsync(string userId, CancellationToken cancellationToken)
         {
-            LogGetCart(logger, userId);
+            LogGetCart(logger, SessionFingerprint.Of(userId));
 
             return RunAsync("GetCart", userId, cancellationToken, async ct =>
             {
@@ -83,7 +85,7 @@ namespace cartservice.store
 
         public async Task EmptyCartAsync(string userId, CancellationToken cancellationToken)
         {
-            LogEmptyCart(logger, userId);
+            LogEmptyCart(logger, SessionFingerprint.Of(userId));
 
             await RunAsync("EmptyCart", userId, cancellationToken, async ct =>
             {
@@ -136,9 +138,12 @@ namespace cartservice.store
             catch (Exception ex)
 #pragma warning restore CA1031
             {
-                LogStoreError(logger, ex, operation, userId);
+                // the key of the cart is the user id: an exception text that names it is rewritten before it is logged or traced
+                string session = SessionFingerprint.Of(userId);
+                Exception safe = RedactedException.Without(ex, userId, session);
+                LogStoreError(logger, safe, operation, session);
                 _ = span?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
-                span?.AddException(ex);
+                _ = span?.AddException(safe, new TagList { { "exception.type", ex.GetType().FullName } });
                 throw ToClientError(ex, callerToken);
             }
         }

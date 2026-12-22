@@ -47,7 +47,16 @@ resources:
   limits:   { cpu: "1", memory: 256Mi }
 ```
 
-**Config / secrets:** `REDIS_ADDR` is not secret while Redis has no password. If you add auth, put the *whole* `REDIS_ADDR` string (it embeds `password=…`) in a `Secret` and use `secretKeyRef`.
+**Config / secrets:** `REDIS_ADDR` is not secret while Redis has no password. With a password put the *whole* `REDIS_ADDR` string (it embeds `password=…`) in a `Secret` and use `secretKeyRef`.
+
+**TLS Redis with a user (ElastiCache Serverless Valkey, planned; not yet run there):**
+
+- `REDIS_ADDR=<endpoint>:6379,ssl=true,user=<user>,password=<password>` from the Secret; a password without commas; no database number.
+- No `SSL_CERT_FILE` and no mounted CA: the certificate is publicly trusted (not verified against ElastiCache).
+- Access string of the user, verified on a local Valkey 8.1 cluster: `on ~* +@read +@write +@connection -@dangerous +info +cluster|nodes`.
+- Network egress to the cache on TCP 6379, and 6380, which ElastiCache Serverless uses for reads according to AWS (not verified here).
+- `OTEL_LOGS_EXPORTER=none` where stdout is collected.
+- `terminationGracePeriodSeconds` 30 is enough ([stop times](operations.md#shutdown)).
 
 **Telemetry:** pushed, not scraped — OTLP/gRPC to Alloy (`global.monitoring.otlpEndpoint`); profiles are pushed to Pyroscope (`PYROSCOPE_ADDR`, off when unset; the Pyroscope .NET profiler loaded by the image entrypoint). Metrics carry `job="cart-service"` and `instance=<pod>`; no scrape annotations or `ServiceMonitor` are needed.
 
